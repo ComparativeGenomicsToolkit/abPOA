@@ -255,41 +255,32 @@ int abpoa_build_guide_tree(abpoa_para_t *abpt, int n_seq, ab_u128_v *mm, int *tr
                                                                               // # total mimizers of i: mm_hit_n[(i*(i+1))/2+i]
                                                                               // # total hits for i and j (i>j): mm_hit_n[(i*(i+1)/2)+j]
     radix_sort_ab_128x(mm->a, mm->a + mm->n); // sort mm by k-mer hash values
-    uint64_t last_x = mm->a[0].x;
-    int *mm_cnt = (int*)_err_malloc(n_seq * sizeof(int));
-    for (_i = 0, i = 1; i < mm->n; ++i) { // collect mm hits
-        if (mm->a[i].x != last_x) {
-            // now [_i, i-1] have the same minimizer k-mer
-            memset(mm_cnt, 0, n_seq * sizeof(int));
-            for (j = _i; j < i; ++j) {
-                // count mm->a[j]
-                rid1 = mm->a[j].y >> 32;
-                ++mm_cnt[rid1];
-                ++mm_hit_n[((rid1 * (rid1+1)) >> 1) + rid1];
-            }
-            for (rid1 = 0; rid1 < n_seq-1; ++rid1) {
-                for (rid2 = rid1+1; rid2 < n_seq; ++rid2) {
-                    mm_hit_n[((rid2 * (rid2 + 1)) >> 1) + rid1] += MIN_OF_TWO(mm_cnt[rid1], mm_cnt[rid2]);
-                }
-            }
-            // next minimizer
-            last_x = mm->a[i].x, _i = i;
+    // For each minimizer k-mer, every pair of sequences that both have it gets MIN of their counts of it.  A pair
+    // where one has none gets 0, so only the sequences that have it (mm_rid, n_rid of them) are paired: the work
+    // is the square of how many sequences share each k-mer, not of how many sequences there are, which matters
+    // as soon as there are many sequences with variants of their own
+    int *mm_cnt = (int*)_err_calloc(n_seq, sizeof(int));
+    int *mm_rid = (int*)_err_malloc(n_seq * sizeof(int)); int n_rid, a, b;
+    for (_i = 0, i = 1; i <= mm->n; ++i) { // collect mm hits
+        if (i < mm->n && mm->a[i].x == mm->a[_i].x) continue;
+        // now [_i, i-1] have the same minimizer k-mer
+        for (j = _i, n_rid = 0; j < i; ++j) {
+            // count mm->a[j]
+            rid1 = mm->a[j].y >> 32;
+            if (mm_cnt[rid1]++ == 0) mm_rid[n_rid++] = rid1;
+            ++mm_hit_n[((rid1 * (rid1+1)) >> 1) + rid1];
         }
-    }
-    // now [_i, i-1] have the same minimizer k-mer
-    memset(mm_cnt, 0, n_seq * sizeof(int));
-    for (j = _i; j < i; ++j) {
-        // count mm->a[j]
-        rid1 = mm->a[j].y >> 32;
-        ++mm_cnt[rid1];
-        ++mm_hit_n[((rid1 * (rid1+1)) >> 1) + rid1];
-    }
-    for (rid1 = 0; rid1 < n_seq-1; ++rid1) {
-        for (rid2 = rid1+1; rid2 < n_seq; ++rid2) {
-            mm_hit_n[((rid2 * (rid2 + 1)) >> 1) + rid1] += MIN_OF_TWO(mm_cnt[rid1], mm_cnt[rid2]);
+        for (a = 0; a < n_rid; ++a) {
+            for (b = a+1; b < n_rid; ++b) {
+                rid1 = MIN_OF_TWO(mm_rid[a], mm_rid[b]), rid2 = MAX_OF_TWO(mm_rid[a], mm_rid[b]);
+                mm_hit_n[((rid2 * (rid2 + 1)) >> 1) + rid1] += MIN_OF_TWO(mm_cnt[rid1], mm_cnt[rid2]);
+            }
         }
+        for (a = 0; a < n_rid; ++a) mm_cnt[mm_rid[a]] = 0;
+        // next minimizer
+        _i = i;
     }
-    free(mm_cnt);
+    free(mm_cnt); free(mm_rid);
 
     // calculate jaccard similarity between each two sequences
     double *jac_sim = (double*)_err_calloc((n_seq * (n_seq-1)) >> 1, sizeof(double));
@@ -309,27 +300,34 @@ int abpoa_build_guide_tree(abpoa_para_t *abpt, int n_seq, ab_u128_v *mm, int *tr
 
     // build guide tree
     // first pick two with the biggest jac (max_i, max_j)
-    int n_in_map = 2; tree_id_map[0] = max_j, tree_id_map[1] = max_i;
-
-    // then, pick one with biggest jac sum with existing sequence in tree_id_map
-    while (n_in_map < n_seq) {
+    // then, pick one with biggest jac sum with existing sequence in tree_id_map.
+    // jac_sum[rid] keeps that sum for each sequence not yet in the tree: when a sequence joins, its jac with
+    // each of the others is added to theirs.  That is the same additions, in the same order, as summing over
+    // tree_id_map afresh for every pick, so the tree is the same, but it is O(n_seq^2) rather than O(n_seq^3)
+    double *jac_sum = (double*)_err_calloc(n_seq, sizeof(double));
+    uint8_t *in_tree = (uint8_t*)_err_calloc(n_seq, sizeof(uint8_t));
+    int n_in_map = 0;
+    rid2 = max_j;
+    while (1) {
+        tree_id_map[n_in_map++] = rid2; in_tree[rid2] = 1;
+        for (rid1 = 0; rid1 < n_seq; ++rid1) {
+            if (in_tree[rid1]) continue;
+            if (rid1 > rid2) jac_sum[rid1] += jac_sim[((rid1 * (rid1-1)) >> 1) + rid2];
+            else jac_sum[rid1] += jac_sim[((rid2 * (rid2-1)) >> 1) + rid1];
+        }
+        if (n_in_map == 1) { rid2 = max_i; continue; }
+        if (n_in_map == n_seq) break;
         max_jac = -1.0, max_i = n_seq;
         for (rid1 = 0; rid1 < n_seq; ++rid1) {
-            jac = 0.0;
-            for (i = 0; i < (size_t)n_in_map; ++i) {
-                rid2 = tree_id_map[i];
-                if (rid1 == rid2) { jac = -1.0; break; }
-                else if (rid1 > rid2) jac += jac_sim[((rid1 * (rid1-1)) >> 1) + rid2];
-                else jac += jac_sim[((rid2 * (rid2-1)) >> 1) + rid1];
-            }
-            if (jac > max_jac) {
-                max_jac = jac;
+            if (!in_tree[rid1] && jac_sum[rid1] > max_jac) {
+                max_jac = jac_sum[rid1];
                 max_i = rid1;
             }
         }
         if (max_i == n_seq) err_fatal(__func__, "Bug in progressive tree building. (2)");
-        tree_id_map[n_in_map++] = max_i;
+        rid2 = max_i;
     }
+    free(jac_sum); free(in_tree);
 
     free(mm_hit_n); free(jac_sim);
     if (abpt->verbose >= ABPOA_INFO_VERBOSE) fprintf(stderr, "done!\n");
